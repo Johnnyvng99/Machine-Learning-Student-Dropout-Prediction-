@@ -1,0 +1,608 @@
+!pip install ucimlrepo
+!pip install phik
+
+# Stacking Classifier
+# Base learners: XGBoost + RandomForest + LightGBM
+# Meta learner: Logistic Regression
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import warnings
+import seaborn as sns
+warnings.filterwarnings('ignore')
+
+from ucimlrepo import fetch_ucirepo
+from imblearn.over_sampling import SMOTE
+from sklearn.model_selection import train_test_split, StratifiedKFold, cross_validate
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import StackingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import classification_report, confusion_matrix, ConfusionMatrixDisplay
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+
+from sklearn.metrics import f1_score, accuracy_score, classification_report
+import shap
+
+print("all packages imported successfully")
+
+# Cell 2 / 4 - Data loading & stratified split (442 per class) + SMOTE on train only
+# Get data from local
+DATA_URL = "data.csv"
+
+try:
+    df_raw = pd.read_csv(DATA_URL, sep=';')
+    print(f"✓ Get: {df_raw.shape}")
+except Exception as e:
+    df_raw = pd.read_csv('/content/data.csv', sep=';')
+    print(f"✓ Get local: {df_raw.shape}")
+
+# Get data from the server
+#student_performance = fetch_ucirepo(id=697)
+#dataset = df_raw
+#X_raw = dataset.data.features.copy()
+#y_raw = dataset.data.targets.copy()
+
+#df = pd.concat([X_raw, y_raw], axis=1)
+#label_map = {'Dropout': 0, 'Enrolled': 1, 'Graduate': 2}
+#df = df[df['Target'].isin(label_map)].copy()
+#df['label'] = df['Target'].map(label_map)
+
+#X_all = df.drop(columns=['Target', 'label']).values
+#y_all = df['label'].values
+
+TARGET_COL = 'Target'
+FEATURE_COLS = [c for c in df_raw.columns if c != TARGET_COL]
+
+label_map = {'Dropout': 0, 'Enrolled': 1, 'Graduate': 2}
+df = df_raw[df_raw[TARGET_COL].isin(label_map)].copy()
+df['label'] = df[TARGET_COL].map(label_map)
+
+X_all = df[FEATURE_COLS].values          # shape (4424, 36)
+y_all = df['label'].values
+
+X_tr_raw, X_te_raw, y_tr_raw, y_te = train_test_split(
+    X_all, y_all, test_size=0.2, stratify=y_all, random_state=42
+)
+
+print("Split result (before SMOTE)")
+print(f"  Train: {X_tr_raw.shape}  Class dist: {dict(zip(*np.unique(y_tr_raw, return_counts=True)))}")
+print(f"  Test : {X_te_raw.shape}  Class dist: {dict(zip(*np.unique(y_te,     return_counts=True)))}")
+
+# ── Apply SMOTE to training set ─────────────────────────
+smote = SMOTE(random_state=42, k_neighbors=5)
+X_tr_res, y_tr = smote.fit_resample(X_tr_raw, y_tr_raw)
+
+print(f"\nAfter SMOTE — Train: {X_tr_res.shape}  "
+      f"Class dist: {dict(zip(*np.unique(y_tr, return_counts=True)))}")
+
+# ── StandardScaler ───────────────────────
+scaler = StandardScaler()
+X_tr = scaler.fit_transform(X_tr_res)
+X_te = scaler.transform(X_te_raw)
+
+print(f"\nFinal — Train: {X_tr.shape}  Test: {X_te.shape}")
+
+# ── Visualize class distribution before/after SMOTE & test set ─
+fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+inv_map = {v: k for k, v in label_map.items()}
+tick_labels = [inv_map[i] for i in sorted(inv_map)]
+
+for ax, data, title in zip(
+        axes,
+        [y_tr_raw, y_tr, y_te],
+        ['Train — Before SMOTE', 'Train — After SMOTE', 'Test Set (442×3)']):
+    counts = [np.sum(data == i) for i in range(3)]
+    bars = ax.bar(tick_labels, counts,
+                  color=['#378ADD', '#E8593C', '#1D9E75'])
+    ax.set_title(title)
+    ax.set_xlabel('Class')
+    ax.set_ylabel('Count')
+    for bar, cnt in zip(bars, counts):
+        ax.text(bar.get_x() + bar.get_width()/2,
+                bar.get_height() + 5,
+                str(cnt), ha='center', va='bottom', fontsize=10)
+
+plt.tight_layout()
+plt.savefig('class_distribution.png', dpi=150)
+plt.show()
+
+# Cell 3 / 4 - build stacking classifier
+base_learners = [
+    ('xgb', XGBClassifier(
+        n_estimators=300, max_depth=6, learning_rate=0.05,
+        subsample=0.8, colsample_bytree=0.8,
+        use_label_encoder=False, eval_metric='mlogloss',
+        random_state=42, n_jobs=-1)),
+    ('rf', RandomForestClassifier(
+        n_estimators=300, max_depth=10,
+        min_samples_leaf=2, random_state=42, n_jobs=-1)),
+    ('lgbm', LGBMClassifier(
+        n_estimators=300, max_depth=6, learning_rate=0.05,
+        subsample=0.8, colsample_bytree=0.8,
+        random_state=42, n_jobs=-1, verbose=-1)),
+]
+
+# meta learner: logistic regression (following Arora 2023)
+meta = LogisticRegression(max_iter=1000, random_state=42)
+
+stacking = StackingClassifier(
+    estimators=base_learners,
+    final_estimator=meta,
+    cv=5,                  # 5-fold CV to generate meta-features, prevents leakage
+    stack_method='predict_proba',
+    passthrough=False,     # meta learner only sees base model probability outputs
+    n_jobs=-1,
+)
+
+print("Training Stacking Classifier...")
+stacking.fit(X_tr, y_tr)
+
+# Cell 4 / 4 - evaluation & comparison against single-model baseline
+label_names = ['Dropout', 'Enrolled', 'Graduate']
+
+# stacking predictions
+y_pred_stack = stacking.predict(X_te)
+
+# single-model baseline: XGBoost alone
+xgb_base = XGBClassifier(
+    n_estimators=300, max_depth=6, learning_rate=0.05,
+    subsample=0.8, colsample_bytree=0.8,
+    use_label_encoder=False, eval_metric='mlogloss',
+    random_state=42, n_jobs=-1)
+xgb_base.fit(X_tr, y_tr)
+y_pred_xgb = xgb_base.predict(X_te)
+
+# print classification reports
+print("=" * 55)
+print("Stacking (XGB + RF + LGBM → LR)")
+print("=" * 55)
+print(classification_report(y_te, y_pred_stack, target_names=label_names))
+
+print("=" * 55)
+print("XGBoost alone (Baseline)")
+print("=" * 55)
+print(classification_report(y_te, y_pred_xgb, target_names=label_names))
+
+# confusion matrix comparison
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+for ax, pred, title in zip(
+        axes,
+        [y_pred_stack, y_pred_xgb],
+        ['Stacking (XGB+RF+LGBM→LR)', 'XGBoost baseline']):
+    ConfusionMatrixDisplay(
+        confusion_matrix(y_te, pred),
+        display_labels=label_names
+    ).plot(ax=ax, colorbar=False, cmap='Blues')
+    ax.set_title(title)
+plt.tight_layout()
+plt.savefig('idea1_stacking_comparison.png', dpi=150)
+plt.show()
+
+# summary metrics table
+from sklearn.metrics import f1_score, accuracy_score
+rows = []
+for name, pred in [('Stacking', y_pred_stack), ('XGBoost', y_pred_xgb)]:
+    rows.append({
+        'Model':      name,
+        'Accuracy':   f"{accuracy_score(y_te, pred):.4f}",
+        'Macro F1':   f"{f1_score(y_te, pred, average='macro'):.4f}",
+        'Weighted F1': f"{f1_score(y_te, pred, average='weighted'):.4f}",
+    })
+print(pd.DataFrame(rows).to_string(index=False))
+
+# Idea 3: feature selection validation
+# Method A: XGBoost importance threshold
+# Method B: SHAP mean absolute value threshold
+# Method C: phi-k correlation threshold (replicating Arora 2023)
+# Comparison: full features vs each selected subset, performance & feature count
+
+# Cell 1 / 4 - imports & data prep
+
+FEATURE_COLS = [c for c in df_raw.columns if c != 'Target']
+orignum_feat = len(FEATURE_COLS)
+
+print(f"Original features: {orignum_feat}  Train: {X_tr.shape[0]}  Test: {X_te.shape[0]}")
+
+# Cell 2 / 4 - full-feature baseline & SHAP calculation
+xgb_full = XGBClassifier(
+    n_estimators=400, max_depth=6, learning_rate=0.05,
+    subsample=0.8, colsample_bytree=0.8,
+    min_child_weight=3, gamma=0.1,
+    use_label_encoder=False, eval_metric='mlogloss',
+    random_state=42, n_jobs=-1)
+xgb_full.fit(X_tr, y_tr)
+
+y_pred_full = xgb_full.predict(X_te)
+f1_full  = f1_score(y_te, y_pred_full, average='macro')
+acc_full = accuracy_score(y_te, y_pred_full)
+print(f"Full-feature baseline  |  Macro F1: {f1_full:.4f}  Accuracy: {acc_full:.4f}")
+
+# Method A: XGBoost built-in feature importance
+imp_xgb = pd.Series(xgb_full.feature_importances_,
+                    index=FEATURE_COLS).sort_values(ascending=False)
+
+# Method B: SHAP mean absolute importance
+print("\nComputing SHAP values...")
+explainer = shap.TreeExplainer(xgb_full)
+idx = np.random.choice(len(X_te), min(500, len(X_te)), replace=False)
+sv = explainer.shap_values(X_te[idx])
+if isinstance(sv, np.ndarray) and sv.ndim == 3:
+    mean_abs_shap = np.abs(sv).mean(axis=2).mean(axis=0)
+elif isinstance(sv, list):
+    mean_abs_shap = np.mean([np.abs(v) for v in sv], axis=0).mean(axis=0)
+else:
+    mean_abs_shap = np.abs(sv).mean(axis=0)
+
+imp_shap = pd.Series(mean_abs_shap, index=FEATURE_COLS).sort_values(ascending=False)
+
+# Method C: phi-k correlation (Arora 2023, threshold 0.4)
+try:
+    import phik
+    df_tmp = df[list(FEATURE_COLS) + ['label']].fillna(0).copy()
+    phik_matrix = df_tmp.phik_matrix(interval_cols=list(FEATURE_COLS))
+    imp_phik = phik_matrix['label'].drop('label').abs().sort_values(ascending=False)
+    phik_available = True
+    print("phi-k done")
+except ImportError:
+    phik_available = False
+    print("phik not installed (pip install phik), skipping Method C")
+
+print("\nTop 10 features (SHAP):")
+print(imp_shap.head(10).to_string())
+
+# Cell 3 / 4 - multi-threshold feature selection experiment
+def eval_subset(feat_cols, label=''):
+    # X_tr / X_te can be either a numpy array or a DataFrame
+    if hasattr(X_tr, 'loc'):                        # DataFrame
+        Xtr_ = X_tr[feat_cols].values
+        Xte_ = X_te[feat_cols].values
+    else:                                           # numpy array
+        col_list = list(FEATURE_COLS)
+        col_idx  = [col_list.index(c) for c in feat_cols]
+        Xtr_ = X_tr[:, col_idx]
+        Xte_ = X_te[:, col_idx]
+
+    m = XGBClassifier(
+        n_estimators=400, max_depth=6, learning_rate=0.05,
+        subsample=0.8, colsample_bytree=0.8,
+        use_label_encoder=False, eval_metric='mlogloss',
+        random_state=42, n_jobs=-1)
+    m.fit(Xtr_, y_tr)
+    pred = m.predict(Xte_)
+    return f1_score(y_te, pred, average='macro'), accuracy_score(y_te, pred)
+
+rows = [{'Method': 'All feature baseline', 'N_features': len(FEATURE_COLS),
+         'Macro_F1': f1_full, 'Accuracy': acc_full}]
+
+# Method A: XGBoost importance threshold sweep
+print("Method A: XGBoost threshold")
+for thr in [0.005, 0.010, 0.015, 0.020]:
+    selected = imp_xgb[imp_xgb >= thr].index.tolist()
+    if len(selected) < 3:
+        continue
+    f1, acc = eval_subset(selected)
+    rows.append({'Method': f'XGB-imp >= {thr}',
+                 'N_features': len(selected),
+                 'Macro_F1': f1, 'Accuracy': acc})
+    print(f"  thr={thr}  n={len(selected):3d}  F1={f1:.4f}  Acc={acc:.4f}")
+
+# Method B: SHAP threshold sweep
+print("\nMethod B: SHAP threshold")
+for thr in [0.01, 0.02, 0.05, 0.10]:
+    selected = imp_shap[imp_shap >= thr].index.tolist()
+    if len(selected) < 3:
+        continue
+    f1, acc = eval_subset(selected)
+    rows.append({'Method': f'SHAP >= {thr}',
+                 'N_features': len(selected),
+                 'Macro_F1': f1, 'Accuracy': acc})
+    print(f"  thr={thr}  n={len(selected):3d}  F1={f1:.4f}  Acc={acc:.4f}")
+
+# Method B': Top-K features by SHAP
+print("\nMethod B': Top-K (SHAP)")
+for k in [10, 15, 20, 25, 30]:
+    selected = imp_shap.head(k).index.tolist()
+    f1, acc = eval_subset(selected)
+    rows.append({'Method': f'Top-{k} (SHAP)',
+                 'N_features': k,
+                 'Macro_F1': f1, 'Accuracy': acc})
+    print(f"  k={k:3d}  F1={f1:.4f}  Acc={acc:.4f}")
+
+# Method C: phi-k threshold (Arora 2023)
+if phik_available:
+    print("\nMethod C: phi-k threshold (Arora 2023)")
+    for thr in [0.3, 0.4, 0.5]:
+        selected = imp_phik[imp_phik >= thr].index.tolist()
+        if len(selected) < 3:
+            continue
+        f1, acc = eval_subset(selected)
+        rows.append({'Method': f'phi-k >= {thr}',
+                     'N_features': len(selected),
+                     'Macro_F1': f1, 'Accuracy': acc})
+        print(f"  thr={thr}  n={len(selected):3d}  F1={f1:.4f}  Acc={acc:.4f}")
+
+result_df = pd.DataFrame(rows)
+print("\nSummary:")
+print(result_df.to_string(index=False))
+
+# Cell 4 / 4 - efficiency vs performance scatter plot & best subset report
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+
+# left: feature count vs macro F1
+colors_map = {
+    'All-feature-baseline': '#888780',
+    'XGB-imp':              '#378ADD',
+    'SHAP':                 '#E8593C',
+    'Top-':                 '#1D9E75',
+    'phi-k':                '#EF9F27',
+}
+for _, row in result_df.iterrows():
+    col = '#888780'
+    for k, c in colors_map.items():
+        if k in row['Method']:
+            col = c
+            break
+    axes[0].scatter(row['N_features'], row['Macro_F1'],
+                    color=col, s=80, zorder=3)
+    axes[0].annotate(row['Method'],
+                     (row['N_features'], row['Macro_F1']),
+                     fontsize=7, xytext=(4, 2), textcoords='offset points')
+
+axes[0].axhline(f1_full, color='#888780', linestyle='--', linewidth=1)
+axes[0].set_xlabel('Number of Features')
+axes[0].set_ylabel('Macro F1 Score')
+axes[0].set_title('Efficiency vs Performance\n(fewer features, same F1 = win)')
+axes[0].grid(True, alpha=0.3)
+
+# right: top-15 SHAP features (recommended subset)
+top15 = imp_shap.head(15)
+orig_cols = [c for c in FEATURE_COLS]
+bar_colors = ['#E8593C' if c not in orig_cols else '#378ADD'
+              for c in top15.index]
+axes[1].barh(top15.index[::-1], top15.values[::-1], color=bar_colors[::-1])
+axes[1].set_xlabel('Mean |SHAP value|')
+axes[1].set_title('Top 15 Features (SHAP)\n Blue=Original')
+
+from matplotlib.patches import Patch
+axes[1].legend(handles=[
+    Patch(facecolor='#378ADD', label='Original'),
+], loc='lower right')
+
+plt.tight_layout()
+plt.savefig('idea3_feature_selection.png', dpi=150)
+plt.show()
+
+# find the best lightweight subset:
+# defined as fewest features with macro F1 >= 99.5% of full-feature baseline
+threshold_f1 = f1_full * 0.995
+candidates = result_df[
+    (result_df['Macro_F1'] >= threshold_f1) &
+    (result_df['Method'] != 'All-feature-baseline')
+].sort_values('N_features')
+
+print("=" * 28)
+print("Best lightweight subset (F1 >= 99.5% of baseline)")
+print("=" * 28)
+if len(candidates):
+    best = candidates.iloc[0]
+    print(f"Method:    {best['Method']}")
+    print(f"Features:  {int(best['N_features'])}  (vs all features {len(FEATURE_COLS)})")
+    print(f"Macro F1:  {best['Macro_F1']:.4f}  (vs baseline {f1_full:.4f})")
+    print(f"Accuracy:  {best['Accuracy']:.4f}  (vs baseline {acc_full:.4f})")
+    reduction = (1 - best['N_features']/len(FEATURE_COLS)) * 100
+    print(f"Reduction: {reduction:.1f}%")
+else:
+    print("No lightweight subset found meeting the threshold, consider lowering threshold_f1.")
+
+# detailed classification report for the best subset
+if len(candidates):
+    method_name = best['Method']
+    if 'SHAP' in method_name and '>=' in method_name:
+        thr = float(method_name.split('>=')[1])
+        sel = imp_shap[imp_shap >= thr].index.tolist()
+    elif 'Top-' in method_name:
+        k   = int(method_name.split('-')[1].split(' ')[0])
+        sel = imp_shap.head(k).index.tolist()
+    elif 'XGB-imp' in method_name:
+        thr = float(method_name.split('>=')[1])
+        sel = imp_xgb[imp_xgb >= thr].index.tolist()
+    else:
+        sel = None
+
+    if sel:
+        col_idx = [list(FEATURE_COLS).index(c) for c in sel]
+        m = XGBClassifier(n_estimators=400, max_depth=6, learning_rate=0.05,
+                          subsample=0.8, colsample_bytree=0.8,
+                          use_label_encoder=False, eval_metric='mlogloss',
+                          random_state=42, n_jobs=-1)
+        m.fit(X_tr[:, col_idx], y_tr)
+        pred = m.predict(X_te[:, col_idx])
+        print(f"\nBest method: ({method_name})")
+        print(classification_report(y_te, pred,
+                                    target_names=['Dropout', 'Enrolled', 'Graduate']))
+        print("Feature list:")
+        for i, c in enumerate(sel, 1):
+            tag = '*' if c not in orig_cols else ' '
+            print(f"  {i:3d}. {tag} {c}")
+
+# Idea 3: feature selection - full comparison training
+# full-feature baseline vs Top-20 SHAP subset
+
+import numpy as np
+import pandas as pd
+import shap
+import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
+from xgboost import XGBClassifier
+from sklearn.metrics import (f1_score, accuracy_score,
+                             classification_report, confusion_matrix,
+                             ConfusionMatrixDisplay)
+
+# shared hyperparams for both models to keep comparison fair
+PARAMS = dict(
+    n_estimators=400, max_depth=6, learning_rate=0.05,
+    subsample=0.8,    colsample_bytree=0.8,
+    min_child_weight=3, gamma=0.1,
+    eval_metric='mlogloss', random_state=42, n_jobs=-1
+)
+TARGET_NAMES = ['Dropout', 'Enrolled', 'Graduate']
+
+# 1. full-feature baseline
+print("=" * 55)
+print("Model A: all-feature baseline (36 features)")
+print("=" * 55)
+
+import time
+
+model_full = XGBClassifier(**PARAMS)
+t0 = time.perf_counter()
+model_full.fit(X_tr, y_tr)
+time_full = time.perf_counter() - t0
+print(f"Training time: {time_full:.2f} s")
+
+pred_full = model_full.predict(X_te)
+f1_full   = f1_score(y_te, pred_full, average='macro')
+acc_full  = accuracy_score(y_te, pred_full)
+
+print(f"Macro F1 : {f1_full:.4f}")
+print(f"Accuracy : {acc_full:.4f}")
+print(classification_report(y_te, pred_full, target_names=TARGET_NAMES))
+
+# 2. SHAP importance based on the full-feature model
+print("Computing SHAP values...")
+explainer = shap.TreeExplainer(model_full)
+idx_sample = np.random.choice(len(X_te), min(500, len(X_te)), replace=False)
+sv = explainer.shap_values(X_te[idx_sample])
+
+# multiclass: sv shape = (n_samples, n_features, n_classes) or list
+if isinstance(sv, np.ndarray) and sv.ndim == 3:
+    mean_abs_shap = np.abs(sv).mean(axis=2).mean(axis=0)
+elif isinstance(sv, list):
+    mean_abs_shap = np.mean([np.abs(v) for v in sv], axis=0).mean(axis=0)
+else:
+    mean_abs_shap = np.abs(sv).mean(axis=0)
+
+imp_shap = pd.Series(mean_abs_shap,
+                     index=FEATURE_COLS).sort_values(ascending=False)
+
+TOP_K    = 25
+sel_cols = imp_shap.head(TOP_K).index.tolist()
+orig_col_list = list(FEATURE_COLS)
+
+print(f"\nTop-{TOP_K} features (SHAP):")
+for i, c in enumerate(sel_cols, 1):
+    print(f"  {i:3d}. {c}  ({imp_shap[c]:.4f})")
+
+# 3. Top-K SHAP subset model
+print("\n" + "=" * 55)
+print(f"Model B: Top-{TOP_K} SHAP subset")
+print("=" * 55)
+
+# index columns (compatible with both numpy array and DataFrame)
+if hasattr(X_tr, 'loc'):
+    Xtr_sub = X_tr[sel_cols].values
+    Xte_sub = X_te[sel_cols].values
+else:
+    col_idx = [orig_col_list.index(c) for c in sel_cols]
+    Xtr_sub = X_tr[:, col_idx]
+    Xte_sub = X_te[:, col_idx]
+
+model_sub = XGBClassifier(**PARAMS)
+t0 = time.perf_counter()
+model_sub.fit(Xtr_sub, y_tr)
+time_sub = time.perf_counter() - t0
+print(f"Training time: {time_sub:.2f} s")
+
+pred_sub = model_sub.predict(Xte_sub)
+f1_sub   = f1_score(y_te, pred_sub, average='macro')
+acc_sub  = accuracy_score(y_te, pred_sub)
+
+print(f"Macro F1 : {f1_sub:.4f}")
+print(f"Accuracy : {acc_sub:.4f}")
+print(classification_report(y_te, pred_sub, target_names=TARGET_NAMES))
+
+# 4. summary comparison table
+summary = pd.DataFrame([
+    {'Model': 'All Feature Baseline',
+     'N_features': len(FEATURE_COLS),
+     'Macro_F1':   round(f1_full, 4),
+     'Accuracy':   round(acc_full, 4),
+     'Train_Time(s)': round(time_full, 2),
+     'F1_delta':   0.0},
+    {'Model': f'Top-{TOP_K} SHAP',
+     'N_features': TOP_K,
+     'Macro_F1':   round(f1_sub, 4),
+     'Accuracy':   round(acc_sub, 4),
+     'Train_Time(s)': round(time_sub, 2),
+     'F1_delta':   round(f1_sub - f1_full, 4)},
+])
+print("\n" + "=" * 55)
+print("Summary comparison")
+print("=" * 55)
+print(summary.to_string(index=False))
+reduction = (1 - TOP_K / len(FEATURE_COLS)) * 100
+print(f"\nFeature reduction: {reduction:.1f}%  "
+      f"({len(FEATURE_COLS)} -> {TOP_K} features)")
+print(f"F1 change: {f1_sub - f1_full:+.4f}")
+
+# 5. visualization: four-panel figure
+fig, axes = plt.subplots(1, 4, figsize=(22, 5))
+
+# 5a. Top-K SHAP bar chart
+top20 = imp_shap.head(TOP_K)
+axes[0].barh(top20.index[::-1], top20.values[::-1], color='#E8593C')
+axes[0].set_xlabel('Mean |SHAP value|')
+axes[0].set_title(f'Top-{TOP_K} Features by SHAP')
+axes[0].grid(axis='x', alpha=0.3)
+
+# 5b. performance comparison bar chart
+x      = np.arange(2)
+labels = ['All feature baseline\n(36 feat)', f'Top-{TOP_K} SHAP\n({TOP_K} feat)']
+f1s    = [f1_full, f1_sub]
+accs   = [acc_full, acc_sub]
+w      = 0.35
+
+bars1 = axes[1].bar(x - w/2, f1s,  w, label='Macro F1', color='#378ADD')
+bars2 = axes[1].bar(x + w/2, accs, w, label='Accuracy', color='#1D9E75')
+axes[1].set_xticks(x); axes[1].set_xticklabels(labels)
+axes[1].set_ylim(min(f1s + accs) - 0.05, max(f1s + accs) + 0.05)
+axes[1].set_ylabel('Score')
+axes[1].set_title('Performance Comparison')
+axes[1].legend()
+axes[1].grid(axis='y', alpha=0.3)
+for bar in list(bars1) + list(bars2):
+    axes[1].text(bar.get_x() + bar.get_width()/2,
+                 bar.get_height() + 0.001,
+                 f'{bar.get_height():.4f}',
+                 ha='center', va='bottom', fontsize=8)
+
+# 5c. confusion matrix for the Top-20 subset model
+cm = confusion_matrix(y_te, pred_sub)
+disp = ConfusionMatrixDisplay(cm, display_labels=TARGET_NAMES)
+disp.plot(ax=axes[2], colorbar=False, cmap='Blues')
+axes[2].set_title(f'Confusion Matrix\nTop-{TOP_K} SHAP Model')
+
+# 5d. training time comparison
+times  = [time_full, time_sub]
+colors = ['#888780', '#E8593C']
+bars   = axes[3].bar(labels, times, color=colors, width=0.4)
+axes[3].set_ylabel('Training Time (s)')
+axes[3].set_title('Training Time Comparison')
+axes[3].grid(axis='y', alpha=0.3)
+for bar, t in zip(bars, times):
+    axes[3].text(bar.get_x() + bar.get_width()/2,
+                 bar.get_height() + 0.05,
+                 f'{t:.2f}s', ha='center', va='bottom', fontsize=9)
+speedup = (1 - time_sub / time_full) * 100
+axes[3].text(0.5, 0.92, f'speedup {speedup:.1f}%',
+             transform=axes[3].transAxes,
+             ha='center', fontsize=10, color='#E8593C',
+             fontweight='bold')
+
+plt.tight_layout()
+plt.savefig('idea3_full_comparison.png', dpi=150, bbox_inches='tight')
+plt.show()
+print("saved: idea3_full_comparison.png")
+
